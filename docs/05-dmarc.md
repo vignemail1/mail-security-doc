@@ -109,14 +109,88 @@ From: user@exemple.fr
 ✓ Aligné (même domaine organisationnel)
 ```
 
-### Condition de validation DMARC
+### Évaluation selon les alignements et définitions SPF, DKIM et DMARC
 
-Pour qu'un email passe la vérification DMARC :
+Voici le tableau complet de l'évaluation DMARC. Rappel des règles :
 
-- **Au moins un** des deux mécanismes (SPF ou DKIM) doit être aligné ET valide
-- Si SPF passe et est aligné → DMARC passe
-- Si DKIM passe et est aligné → DMARC passe
-- Si les deux échouent ou ne sont pas alignés → DMARC échoue
+- **DMARC passe (pass)** si **au moins un** des deux alignements (SPF **ou** DKIM) est valide.
+- **DMARC échoue (fail)** si **les deux** échouent ou sont absents.
+- La **politique** (`p=`) ne détermine pas le pass/fail, mais l'**action appliquée** par le serveur destinataire.
+- **Politique manquante** (pas d'enregistrement `_dmarc`) : pas de vérification DMARC, les résultats SPF/DKIM bruts sont utilisés (voire aucun contrôle), et aucun rapport n'est généré.
+
+#### Tableau d'évaluation DMARC
+
+| Alignement SPF | Alignement DKIM | Résultat DMARC | Politique `p=` | Action appliquée |
+|---|---|---|---|---|
+| ✅ pass | ✅ pass | **pass** | quelle qu'elle soit | Délivré normalement |
+| ✅ pass | ❌ fail | **pass** | quelle qu'elle soit | Délivré normalement |
+| ❌ fail | ✅ pass | **pass** | quelle qu'elle soit | Délivré normalement |
+| ❌ fail | ❌ fail | **fail** | `p=reject` | **Rejeté** (message refusé, pas délivré) |
+| ❌ fail | ❌ fail | **fail** | `p=quarantine` | **Mis en quarantaine** (généralement dossier spam) |
+| ❌ fail | ❌ fail | **fail** | `p=none` | **Délivré** (surveillance seule, rapports envoyés) |
+| ✅ pass | ❌ fail | **pass** | — | Délivré (un seul alignement suffit) |
+| ❌ fail | ✅ pass | **pass** | — | Délivré |
+| ❌ fail | ❌ fail | **fail** | **politique manquante** (pas de `_dmarc`) | Aucune action DMARC : délivré ou filtré selon les règles locales SPF/DKIM du destinataire ; **aucun rapport DMARC** |
+| absent/aucun | absent/aucun | **fail** | `p=reject/quarantine` | Rejeté / mis en quarantaine |
+| absent/aucun | absent/aucun | **fail** | `p=none` ou manquante | Délivré (aucune protection effective) |
+
+#### Points clés à retenir
+
+1. **Un seul alignement suffit** : SPF et DKIM fonctionnent en redondance ; DMARC ne exige pas les deux.
+2. **L'alignement** porte sur la correspondance entre le domaine `From:` visible et :
+   - le domaine SPF (`MAIL FROM` / `Return-Path`) pour SPF — avec `aspf=r` (relaxé, sous-domaines acceptés) ou `aspf=s` (strict) ;
+   - le domaine de la signature DKIM (`d=`) — avec `adkim=r` ou `adkim=s`.
+3. **`p=none` = mode surveillance** : les messages échoués sont quand même délivrés ; c'est la phase de collecte de rapports avant de passer à `quarantine` puis `reject`.
+4. **Politique manquante** : le domaine n'a **aucune protection DMARC** — l'usurpation du domaine `From:` n'est ni bloquée ni tracée, même si SPF ou DKIM échouent. Il existe aussi le cas intermédiaire où l'enregistrement existe mais sans balise `p=` valide : l'enregistrement est alors ignoré (équivalent à absent).
+5. **Sous-domaines** : sans enregistrement propre, ils héritent de la politique du domaine organisationnel ou de la balise `sp=` si définie.
+
+
+#### Plusieurs grands opérateurs emails ont des exigences plus fortes
+
+Ce qui a changé concerne les **expéditeurs en volume (bulk senders)** : SPF **et** DKIM doivent désormais tous deux **exister et passer** — mais l'**alignement DMARC** proprement dit reste sur la règle du « ou » (alignement avec SPF **ou** DKIM). Le standard DMARC (RFC 7489) lui-même n'a pas changé ; ce sont les conditions d'acceptation des grands opérateurs qui se sont durcies.
+
+**Les trois vagues de durcissement**
+
+1. Google (Gmail) — depuis le 1er février 2024
+
+    - **Tous les expéditeurs** : SPF **ou** DKIM minimum, DNS direct/inversé (PTR) valides, TLS, taux de spam < 0,3 %.
+    - **Bulk senders** (≥ ~5 000 messages/jour vers des comptes Gmail personnels) :
+        - **SPF et DKIM obligatoires tous les deux** (clé DKIM ≥ 1024 bits)
+        - **Enregistrement DMARC obligatoire**, au minimum `p=none`
+        - **Alignement** du domaine `From:` avec SPF **ou** DKIM (alignement relaxé accepté)
+        - Désabonnement en un clic (RFC 8058) pour le marketing, honoré sous 2 jours
+    - Sanction : rejets progressifs (codes `5.7.26`, `421 4.7.40` si DMARC absent, etc.).
+
+2. Yahoo — depuis février 2024 (déploiement progressif)
+    Règles quasi identiques à Google : SPF **et** DKIM pour les bulk senders, **DMARC au moins `p=none` qui doit passer** (« DMARC must pass »), one-click unsubscribe honoré sous 2 jours, taux de plaintes < 0,3 %. Yahoo ne publie pas de seuil de volume précis.
+
+3. Microsoft (Outlook.com, Hotmail, Live, MSN) — annoncé le 2 avril 2025, appliqué depuis le 5 mai 2025
+    
+    - S'applique aux domaines envoyant **≥ 5 000 messages/jour** vers les adresses grand public Microsoft.
+    - **SPF doit passer** ET **DKIM doit passer** — c'est là que Microsoft va plus loin que la logique DMARC classique : les deux doivent passer, le « ou » ne s'applique qu'à l'**alignement** (avec SPF ou DKIM, « de préférence les deux » selon Microsoft).
+    - **DMARC obligatoire, au minimum `p=none`**, avec alignement.
+    - Sanction : rejet avec le code **`550 5.7.515`** (« sending domain does not meet the required authentication level ») — le simple routage en courrier indésirable annoncé au départ est passé au rejet effectif.
+
+## Synthèse comparative
+
+| Exigence | Gmail | Yahoo | Microsoft |
+|---|---|---|---|
+| SPF **ou** DKIM (tous expéditeurs) | ✅ | ✅ | — |
+| SPF **et** DKIM (bulk senders) | ✅ (≥ 5 000/j) | ✅ (seuil non publié) | ✅ (≥ 5 000/j) |
+| DMARC publié (min `p=none`) | ✅ bulk | ✅ bulk | ✅ bulk |
+| Alignement DMARC | SPF **ou** DKIM | SPF **ou** DKIM (doit passer) | SPF **ou** DKIM (« preferably both ») |
+| One-click unsubscribe | ✅ marketing | ✅ marketing (2 j) | Recommandé |
+| Taux de spam < 0,3 % | ✅ | ✅ | Non publié |
+
+## Ce que ça change pour le tableau précédent
+
+- La **logique DMARC standard** reste inchangée : un seul alignement suffit pour un `pass`.
+- Mais dans la **pratique de la délivrabilité**, pour un expéditeur en volume vers Gmail/Yahoo/Microsoft, la ligne « ❌ SPF fail / ✅ DKIM pass → pass » n'est plus suffisante : **si SPF ne passe pas du tout, le message peut être rejeté** (chez Microsoft notamment, via `550 5.7.515`) même si DMARC passe par DKIM.
+- Et l'absence de politique DMARC (auparavant « aucune action ») vaut désormais **rejet ou classement spam** chez ces trois opérateurs pour les bulk senders.
+
+Sources : [dmarcian – Microsoft Enforces SPF, DKIM, DMARC](https://dmarcian.com/microsoft-enforces-spf-dkim-dmarc/), [Mailercloud – Microsoft Sender Requirements 2026](https://www.mailercloud.com/blog/microsoft-sender-requirements), [Mailercloud – Gmail & Yahoo Sender Requirements 2026](https://www.mailercloud.com/blog/gmail-yahoo-sender-requirements), [Mail Exchange – Gmail and Yahoo bulk sender requirements](https://mailexchange.com/guides/gmail-yahoo-bulk-sender-requirements/), [PowerDMARC – Outlook Enforces DMARC](https://powerdmarc.com/dmarc-outlook-email-authentication/).
+
+
 
 ## Structure d'un enregistrement DMARC
 
